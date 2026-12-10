@@ -1,0 +1,4 @@
+mode
+hook-log.jsonl*
+__pycache__/
+*.bak-*
