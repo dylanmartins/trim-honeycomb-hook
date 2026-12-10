@@ -174,6 +174,60 @@ class TrimHoneycombTest(unittest.TestCase):
     def test_invalid_input_fails_open(self):
         self.assertEqual(self.run_hook("not json", mode="trim"), "")
 
+    def last_log_entry(self):
+        return json.loads((self.dir / "hook-log.jsonl").read_text().splitlines()[-1])
+
+    def agent_payload(self, agent_type):
+        return {**self.payload(SAMPLE), "agent_id": "a1", "agent_type": agent_type}
+
+    def write_agent_modes(self, content):
+        (self.dir / "agent-modes.json").write_text(content if isinstance(content, str) else json.dumps(content))
+
+    def test_subagent_uses_its_own_mode(self):
+        self.write_agent_modes({"honeycomb-trends": "compact"})
+        out = json.loads(self.run_hook(self.agent_payload("honeycomb-trends"), mode="trim"))
+        self.assertIn("count - api [1 - 9] last 3, 1h buckets", out["hookSpecificOutput"]["updatedMCPToolOutput"])
+        entry = self.last_log_entry()
+        self.assertEqual((entry["mode"], entry["mode_source"]), ("compact", "agent"))
+        self.assertEqual((entry["agent_id"], entry["agent_type"]), ("a1", "honeycomb-trends"))
+
+    def test_subagent_without_an_entry_uses_the_mode_file(self):
+        self.write_agent_modes({"honeycomb-trends": "compact"})
+        out = json.loads(self.run_hook(self.agent_payload("Explore"), mode="trim"))
+        self.assertIn("1 series omitted by hook", out["hookSpecificOutput"]["updatedMCPToolOutput"])
+        self.assertEqual(self.last_log_entry()["mode_source"], "file")
+
+    def test_main_session_ignores_agent_modes(self):
+        self.write_agent_modes({"honeycomb-trends": "compact"})
+        self.run_hook(self.payload(SAMPLE), mode="trim")
+        entry = self.last_log_entry()
+        self.assertEqual((entry["mode"], entry["mode_source"], entry["agent_type"]), ("trim", "file", None))
+
+    def test_subagent_can_turn_trimming_off(self):
+        self.write_agent_modes({"raw-charts": "log"})
+        self.assertEqual(self.run_hook(self.agent_payload("raw-charts"), mode="trim"), "")
+        self.assertEqual(self.last_log_entry()["mode_source"], "agent")
+
+    def test_unknown_agent_mode_falls_back_to_the_mode_file(self):
+        self.write_agent_modes({"honeycomb-trends": "compactt"})
+        self.run_hook(self.agent_payload("honeycomb-trends"), mode="trim")
+        entry = self.last_log_entry()
+        self.assertEqual((entry["mode"], entry["mode_source"]), ("trim", "file"))
+        self.assertIn("unknown mode 'compactt' for agent 'honeycomb-trends'", entry["mode_notes"])
+
+    def test_invalid_agent_modes_file_falls_back_to_the_mode_file(self):
+        self.write_agent_modes("{not json")
+        self.run_hook(self.agent_payload("honeycomb-trends"), mode="trim")
+        entry = self.last_log_entry()
+        self.assertEqual((entry["mode"], entry["mode_source"]), ("trim", "file"))
+        self.assertIn("agent-modes.json is not valid JSON", entry["mode_notes"])
+
+    def test_unknown_mode_file_value_falls_back_to_log(self):
+        self.assertEqual(self.run_hook(self.payload(SAMPLE), mode="trimm"), "")
+        entry = self.last_log_entry()
+        self.assertEqual((entry["mode"], entry["mode_source"]), ("log", "default"))
+        self.assertIn("unknown mode 'trimm' in mode file", entry["mode_notes"])
+
     def test_log_rotates_into_at_most_five_files(self):
         script = self.dir / "trim_honeycomb.py"
         script.write_text(script.read_text().replace("LOG_MAX_BYTES = 200_000", "LOG_MAX_BYTES = 500"))

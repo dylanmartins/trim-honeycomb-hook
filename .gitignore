@@ -2,3 +2,4 @@ mode
 hook-log.jsonl*
 __pycache__/
 *.bak-*
+agent-modes.json
