@@ -145,7 +145,13 @@ cp trim_honeycomb.py ~/.claude/hooks/honeycomb-trim/
 echo trim > ~/.claude/hooks/honeycomb-trim/mode
 ```
 
-To give some agents another mode, add `agent-modes.json` too (see [A mode per agent](#a-mode-per-agent)).
+Optionally, give some subagents another mode (see [A mode per agent](#a-mode-per-agent)):
+
+```sh
+echo '{"honeycomb-trends": "compact"}' > ~/.claude/hooks/honeycomb-trim/agent-modes.json
+```
+
+To upgrade, copy only `trim_honeycomb.py` again. `mode` and `agent-modes.json` are kept, and settings need no change.
 
 Add this to `~/.claude/settings.json` (merge it with any `hooks` you already have):
 
