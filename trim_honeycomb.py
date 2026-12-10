@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """PostToolUse hook for the Honeycomb MCP: logs, and optionally trims, tool results.
 
-Mode is read from the `mode` file next to this script on every call:
+Mode is read on every call. A call made inside a subagent uses that agent's entry in `agent-modes.json`, keyed by
+the hook input's `agent_type`; every other call uses the `mode` file next to this script, and `log` when neither is set:
 - `log` (default) never changes the output; it records what `trim` would remove.
 - `trim` drops each time-series chart and leaves a pointer to the untrimmed summary resource (largest saving).
 - `compact` keeps each chart's header line plus its peak and low times, and the same pointer.
+An unknown mode falls back to the next source and is noted in the log.
 Both change the output via `updatedMCPToolOutput`. Any failure leaves the original output untouched (fail open).
 """
 
@@ -18,6 +20,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MODE_FILE = HERE / "mode"
+AGENT_MODES_FILE = HERE / "agent-modes.json"
 LOG_FILE = HERE / "hook-log.jsonl"
 LOG_MAX_BYTES = 200_000
 LOG_KEEP_FILES = 5
@@ -171,17 +174,46 @@ def compact_time_series(text, server=None):
 
 
 CHART_RULES = {"log": omit_time_series, "trim": omit_time_series, "compact": compact_time_series}
+MODES = tuple(CHART_RULES)
 OTHER_RULES = [
     ("dataset_semantics", partial(DATASET_SEMANTICS.sub, "")),
     ("result_urls", partial(RESULT_URLS.sub, "")),
 ]
 
 
-def read_mode():
+def agent_mode(agent_type):
+    """Mode set for this subagent in agent-modes.json, or None when it has none."""
+    if not agent_type:
+        return None
     try:
-        return MODE_FILE.read_text().strip() or "log"
+        modes = json.loads(AGENT_MODES_FILE.read_text())
     except OSError:
-        return "log"
+        return None
+    mode = modes.get(agent_type) if isinstance(modes, dict) else None
+    return mode.strip() if isinstance(mode, str) else None
+
+
+def read_mode(agent_type=None):
+    """Returns (mode, source, notes): the subagent's mode from agent-modes.json, else the mode file, else log."""
+    notes = []
+    mode = None
+    try:
+        mode = agent_mode(agent_type)
+    except ValueError:
+        notes.append("agent-modes.json is not valid JSON")
+    if mode in MODES:
+        return mode, "agent", notes
+    if mode:
+        notes.append(f"unknown mode {mode!r} for agent {agent_type!r}")
+    try:
+        mode = MODE_FILE.read_text().strip()
+    except OSError:
+        return "log", "default", notes
+    if mode in MODES:
+        return mode, "file", notes
+    if mode:
+        notes.append(f"unknown mode {mode!r} in mode file")
+    return "log", "default", notes
 
 
 def server_name(tool_name):
@@ -264,15 +296,23 @@ def log(entry):
 
 
 def main():
-    entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": read_mode()}
+    entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "log"}
     try:
         payload = json.load(sys.stdin)
         response = payload.get("tool_response")
+        agent_type = payload.get("agent_type")
+        mode, source, notes = read_mode(agent_type)
         entry.update(
+            mode=mode,
+            mode_source=source,
             session_id=payload.get("session_id"),
+            agent_id=payload.get("agent_id"),
+            agent_type=agent_type,
             tool_name=payload.get("tool_name"),
             shape=describe_shape(response),
         )
+        if notes:
+            entry["mode_notes"] = notes
         removed = {}
         chart_rule = CHART_RULES.get(entry["mode"], omit_time_series)
         result = trim_response(response, removed, chart_rule, server_name(payload.get("tool_name")))

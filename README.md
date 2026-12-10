@@ -57,6 +57,36 @@ echo compact > ~/.claude/hooks/honeycomb-trim/mode
 
 Starting in `log` mode is a safe way to see how much a server's results would shrink before turning trimming on.
 
+An unknown mode is ignored: the hook falls back to `log` and notes the bad value in the log.
+
+### A mode per agent
+
+Subagents can use a different mode from the rest of the session. A common setup is `trim` for everything and `compact`
+for an agent that answers trend questions, so it reads peaks and lows without an extra call.
+
+When a subagent makes the tool call, Claude Code adds its name to the hook input as `agent_type` (for example
+`Explore`, or the `name` of an agent in `.claude/agents/`). The hook looks that name up in `agent-modes.json` next to
+the script:
+
+```json
+{
+  "honeycomb-trends": "compact",
+  "Explore": "trim"
+}
+```
+
+The mode is chosen in this order:
+
+1. the subagent's entry in `agent-modes.json`,
+2. the `mode` file,
+3. `log`.
+
+The main session has no `agent_type`, so it always uses the `mode` file. The file is read on every call, like `mode`,
+and is optional. An agent can also be set to `log` to see its charts untouched.
+
+Use this file rather than a `hooks:` entry in the agent's frontmatter. Frontmatter hooks run alongside the global
+one, so both would try to replace the same result.
+
 ## Evidence
 
 Measured with Claude Code's OpenTelemetry telemetry (per-request `input_tokens`, `cache_creation_tokens`, `cost_usd`)
@@ -115,6 +145,8 @@ cp trim_honeycomb.py ~/.claude/hooks/honeycomb-trim/
 echo trim > ~/.claude/hooks/honeycomb-trim/mode
 ```
 
+To give some agents another mode, add `agent-modes.json` too (see [A mode per agent](#a-mode-per-agent)).
+
 Add this to `~/.claude/settings.json` (merge it with any `hooks` you already have):
 
 ```json
@@ -144,9 +176,10 @@ Claude Code reloads settings automatically; new tool calls use the hook straight
 
 ## Log
 
-Each call appends one JSON line to `hook-log.jsonl` with the mode, tool name, response shape, original and trimmed
-character counts, characters removed per rule and whether the output was replaced. In `log` mode the counts show what
-`trim` would remove.
+Each call appends one JSON line to `hook-log.jsonl` with the mode and where it came from (`mode_source`: `agent`,
+`file` or `default`), the subagent's `agent_id` and `agent_type` when there is one, tool name, response shape, original
+and trimmed character counts, characters removed per rule and whether the output was replaced. In `log` mode the counts
+show what `trim` would remove. A bad mode value or an invalid `agent-modes.json` is listed under `mode_notes`.
 
 The log has a fixed size. At 200 KB (about 600 calls) it rotates into `hook-log.jsonl.1` to `.4` and the oldest file is
 deleted, so it never uses more than about 1 MB. Change `LOG_MAX_BYTES` and `LOG_KEEP_FILES` at the top of the script.
