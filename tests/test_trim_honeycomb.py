@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "trim_honeycomb.py"
+REAL_CHART = (Path(__file__).resolve().parent / "fixtures" / "run_query_time_series.md").read_text()
 
 SAMPLE = """# Results
 
@@ -67,13 +68,16 @@ class TrimHoneycombTest(unittest.TestCase):
         self.assertIn("| 42 | api |", text)
         self.assertIn("query_run_pk: ab-123", text)
         self.assertIn("query_url:", text)
-        self.assertNotIn("# Time Series", text)
+        self.assertIn("count - api [1 - 9] last 3, 1h buckets", text)
+        self.assertNotIn("9┤", text)
         self.assertNotIn("Dataset semantics", text)
         self.assertNotIn("query_result_json", text)
 
     def test_string_response_is_trimmed(self):
         out = json.loads(self.run_hook(self.payload(SAMPLE), mode="trim"))
-        self.assertNotIn("# Time Series", out["hookSpecificOutput"]["updatedMCPToolOutput"])
+        text = out["hookSpecificOutput"]["updatedMCPToolOutput"]
+        self.assertIn("count - api [1 - 9]", text)
+        self.assertNotIn("9┤", text)
 
     def test_log_mode_is_the_default_and_changes_nothing(self):
         self.assertEqual(self.run_hook(self.payload(SAMPLE)), "")
@@ -81,6 +85,49 @@ class TrimHoneycombTest(unittest.TestCase):
         self.assertEqual(entry["mode"], "log")
         self.assertFalse(entry["applied"])
         self.assertGreater(entry["original_chars"], entry["trimmed_chars"])
+
+    def trimmed_text(self, text):
+        out = json.loads(self.run_hook(self.payload([{"type": "text", "text": text}]), mode="trim"))
+        return out["hookSpecificOutput"]["updatedMCPToolOutput"][0]["text"]
+
+    def test_chart_is_replaced_by_its_header_and_peak_and_low_times(self):
+        text = self.trimmed_text(REAL_CHART)
+        self.assertIn("COUNT [757 - 15976] last 2685 (partial: 10min41s of 15min), 15min buckets", text)
+        self.assertIn("peak 15976 ≈ 11:00Z", text)
+        self.assertIn("low 757 ≈ 06:15Z, 07:15Z", text)
+        self.assertNotIn("┤", text)
+        self.assertNotIn("Each point is one bucket", text)
+        self.assertLess(len(text), len(REAL_CHART) / 3)
+
+    def test_pointer_names_the_summary_resource_of_this_run(self):
+        text = self.trimmed_text(REAL_CHART)
+        self.assertIn("Full chart: read MCP resource honeycomb://query-run/example-team/ab-456/summary", text)
+
+    def test_pointer_without_run_pk_still_says_where_the_chart_is(self):
+        text = self.trimmed_text(REAL_CHART.split("---\nMetadata:")[0])
+        self.assertIn("Full chart: re-run the query, or read its summary resource.", text)
+
+    def test_every_series_keeps_its_own_summary(self):
+        chart = REAL_CHART.split("```\n")[1]
+        second = chart.replace("COUNT [757 - 15976] last 2685", "P99(duration_ms) [757 - 15976] last 12")
+        text = self.trimmed_text(REAL_CHART.replace(chart, chart + second))
+        self.assertIn("COUNT [757 - 15976] last 2685", text)
+        self.assertIn("P99(duration_ms) [757 - 15976] last 12", text)
+        self.assertEqual(text.count("peak 15976 ≈ 11:00Z"), 2)
+
+    def test_unreadable_axis_keeps_the_header_without_times(self):
+        text = self.trimmed_text(REAL_CHART.replace("2026-12-10T08:00Z", "Dec 10 08:00"))
+        self.assertIn("COUNT [757 - 15976] last 2685", text)
+        self.assertNotIn("peak", text)
+        self.assertNotIn("┤", text)
+
+    def test_axis_crossing_midnight_moves_to_the_next_day(self):
+        text = self.trimmed_text(
+            REAL_CHART.replace("2026-12-10T08:00Z", "2026-12-10T22:00Z")
+            .replace("10:00Z", "00:00Z")
+            .replace("12:00Z", "02:00Z")
+        )
+        self.assertIn("peak 15976 ≈ 01:00Z", text)
 
     def test_non_text_blocks_are_kept(self):
         link = {"type": "resource_link", "uri": "honeycomb://query-run/x"}

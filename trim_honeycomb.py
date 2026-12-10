@@ -9,6 +9,8 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,13 +20,139 @@ LOG_MAX_BYTES = 200_000
 LOG_KEEP_FILES = 5
 
 TIME_SERIES = re.compile(r"^# Time Series\n.*?(?=^# |^---$|\Z)", re.MULTILINE | re.DOTALL)
+SERIES_HEADER = re.compile(r"\[[^\]]* - [^\]]*\].*\bbuckets?\b")
+BUCKET_SIZE = re.compile(r"(\d+)\s*(s|sec|min|m|h|hr|d|day)s?\s+buckets?\b")
+RUN_PK = re.compile(r"^\s*query_run_pk:\s*\"?([\w-]+)\"?\s*$", re.MULTILINE)
+QUERY_URL_TEAM = re.compile(r"query_url:\s*\"?https?://[^/\s]+/([\w-]+)/")
+FULL_LABEL = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})Z$")
+TIME_LABEL = re.compile(r"^(\d{2}):(\d{2})Z$")
+UNIT_SECONDS = {"s": 1, "sec": 1, "min": 60, "m": 60, "h": 3600, "hr": 3600, "d": 86400, "day": 86400}
+PLOT_DOT = "·"
+MAX_TIMES_LISTED = 3
 DATASET_SEMANTICS = re.compile(r"^---\nDataset semantics:\n(?:[ \t].*(?:\n|\Z))*", re.MULTILINE)
 RESULT_URLS = re.compile(r"^[ \t]*query_result_(?:json|image): .*(?:\n|\Z)", re.MULTILINE)
 
+
+
+def bucket_seconds(header):
+    match = BUCKET_SIZE.search(header)
+    return int(match.group(1)) * UNIT_SECONDS[match.group(2)] if match else None
+
+
+def tick_times(axis_line, label_line):
+    """Maps tick columns on the x axis to the times printed under them."""
+    ticks = [i for i, ch in enumerate(axis_line) if ch == "┬"]
+    labels = label_line.split()
+    if len(ticks) < 2 or len(labels) != len(ticks):
+        return None
+    points, day, previous = [], None, None
+    for column, label in zip(ticks, labels):
+        full, short = FULL_LABEL.match(label), TIME_LABEL.match(label)
+        if full:
+            day = datetime.strptime(full.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            hour, minute = int(full.group(2)), int(full.group(3))
+        elif short and day is not None:
+            hour, minute = int(short.group(1)), int(short.group(2))
+        else:
+            return None
+        moment = day + timedelta(hours=hour, minutes=minute)
+        if previous is not None and moment <= previous:
+            day += timedelta(days=1)
+            moment += timedelta(days=1)
+        points.append((column, moment))
+        previous = moment
+    return points
+
+
+def column_time(column, points, bucket):
+    (c0, t0), (c1, t1) = points[0], points[-1]
+    seconds = (t1 - t0).total_seconds() * (column - c0) / (c1 - c0)
+    moment = t0 + timedelta(seconds=seconds)
+    if bucket:
+        epoch = moment.timestamp()
+        moment = datetime.fromtimestamp(round(epoch / bucket) * bucket, tz=timezone.utc)
+    return moment
+
+
+def row_times(row, gutter, points, bucket, long_range):
+    fmt = "%m-%dT%H:%MZ" if long_range else "%H:%MZ"
+    times = []
+    for column in (i for i, ch in enumerate(row) if ch == PLOT_DOT and i > gutter):
+        label = column_time(column, points, bucket).strftime(fmt)
+        if label not in times:
+            times.append(label)
+    if not times:
+        return None
+    listed = ", ".join(times[:MAX_TIMES_LISTED])
+    return listed + (", ..." if len(times) > MAX_TIMES_LISTED else "")
+
+
+def summarise_chart(header, lines):
+    """Peak and low times of one ASCII chart, or None when its axis cannot be read."""
+    value_rows = [line for line in lines if "┤" in line]
+    axis_index = next((i for i, line in enumerate(lines) if "└" in line), None)
+    if len(value_rows) < 2 or axis_index is None or axis_index + 1 >= len(lines):
+        return None
+    points = tick_times(lines[axis_index], lines[axis_index + 1])
+    if not points:
+        return None
+    long_range = (points[-1][1] - points[0][1]) >= timedelta(days=1)
+    bucket = bucket_seconds(header)
+    parts = []
+    for name, row in (("peak", value_rows[0]), ("low", value_rows[-1])):
+        gutter = row.index("┤")
+        value = row[:gutter].strip()
+        times = row_times(row, gutter, points, bucket, long_range)
+        if times:
+            parts.append(f"{name} {value} ≈ {times}")
+    return ", ".join(parts) or None
+
+
+def split_charts(block):
+    charts, current = [], None
+    for line in block.splitlines():
+        if SERIES_HEADER.search(line) and "┤" not in line:
+            current = (line.strip(), [])
+            charts.append(current)
+        elif current is not None:
+            current[1].append(line)
+    return charts
+
+
+def summary_pointer(text):
+    run_pk = RUN_PK.search(text)
+    if not run_pk:
+        return "Full chart: re-run the query, or read its summary resource."
+    team = QUERY_URL_TEAM.search(text)
+    prefix = f"honeycomb://query-run/{team.group(1)}/" if team else "honeycomb://query-run/"
+    return f"Full chart: read MCP resource {prefix}{run_pk.group(1)}/summary"
+
+
+def compact_time_series(text):
+    """Replaces each ASCII chart with its header line plus peak and low times, keeping the trend readable."""
+
+    def replace(match):
+        section = match.group(0)
+        blocks = re.findall(r"```[^\n]*\n(.*?)```", section, re.DOTALL)
+        charts = [chart for block in blocks for chart in split_charts(block)]
+        if not charts:
+            return ""
+        lines = ["# Time Series (chart trimmed by hook)"]
+        for header, chart_lines in charts:
+            lines.append(header)
+            summary = summarise_chart(header, chart_lines)
+            if summary:
+                lines.append(f"  {summary}")
+        lines.append(summary_pointer(text))
+        return "\n".join(lines) + "\n\n"
+
+    return TIME_SERIES.sub(replace, text)
+
+
 RULES = [
-    ("time_series", TIME_SERIES),
-    ("dataset_semantics", DATASET_SEMANTICS),
-    ("result_urls", RESULT_URLS),
+    ("time_series", compact_time_series),
+    ("dataset_semantics", partial(DATASET_SEMANTICS.sub, "")),
+    ("result_urls", partial(RESULT_URLS.sub, "")),
 ]
 
 
@@ -36,9 +164,9 @@ def read_mode():
 
 
 def trim_text(text, removed):
-    for name, pattern in RULES:
+    for name, rule in RULES:
         before = len(text)
-        text = pattern.sub("", text)
+        text = rule(text)
         removed[name] = removed.get(name, 0) + before - len(text)
     return re.sub(r"\n{3,}", "\n\n", text)
 

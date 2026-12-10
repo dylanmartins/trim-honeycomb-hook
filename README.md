@@ -7,15 +7,38 @@ signed download URLs. The charts are most of the text (about 85% of a typical re
 answer. Every character of a tool result is added to the conversation and re-read on every later request, so this
 noise costs tokens for the rest of the session.
 
-The hook removes:
+The hook:
 
-- the `# Time Series` section,
-- the `Dataset semantics:` block,
-- the `query_result_json` and `query_result_image` URL lines.
+- replaces each ASCII chart in the `# Time Series` section with its header line (min, max, last value, bucket size),
+  the approximate times of the peak and the low, and a pointer to the query's summary resource, which still holds the
+  full chart,
+- removes the `Dataset semantics:` block,
+- removes the `query_result_json` and `query_result_image` URL lines.
 
 It keeps the results table, metadata, `query_url`, `query_run_pk` and any non-text blocks (resource links).
 
+### Why the charts are summarised, not dropped
+
+The results table is aggregated over the whole time window, so the chart is the only place a `run_query` result shows
+change over time. Dropping it silently means Claude cannot answer "when did errors start?" or "was there a spike after
+the deploy?" from the result, and does not know the data was there. The summary keeps that answer in about 250
+characters instead of about 2,000 per chart:
+
+```
+# Time Series (chart trimmed by hook)
+COUNT [757 - 15976] last 2685 (partial: 10min41s of 15min), 15min buckets
+  peak 15976 ≈ 11:00Z, low 757 ≈ 06:15Z, 07:15Z
+Full chart: read MCP resource honeycomb://query-run/example-team/ab-456/summary
+```
+
+Times are read from the chart's x axis and rounded to the nearest bucket, so they are accurate to about one bucket. If
+the axis cannot be read, only the header line is kept. Reading an MCP resource is not a `mcp__` tool call, so the hook
+does not trim the full chart when Claude asks for it.
+
 ## Evidence
+
+The numbers below were measured when the hook still dropped the charts completely; the summary adds back about 250
+characters per chart.
 
 Measured with Claude Code's OpenTelemetry telemetry (per-request `input_tokens`, `cache_creation_tokens`, `cost_usd`).
 The same 5 `run_query` calls (fixed past time window, so the results never change) were run in parallel, 4 times without
