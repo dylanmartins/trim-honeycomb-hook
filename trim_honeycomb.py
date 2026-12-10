@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """PostToolUse hook for the Honeycomb MCP: logs, and optionally trims, tool results.
 
-Mode is read from the `mode` file next to this script on every call: `log` (default) never changes the output,
-`trim` replaces it via `updatedMCPToolOutput`. Any failure leaves the original output untouched (fail open).
+Mode is read from the `mode` file next to this script on every call:
+- `log` (default) never changes the output; it records what `trim` would remove.
+- `trim` drops each time-series chart and leaves a pointer to the untrimmed summary resource (largest saving).
+- `compact` keeps each chart's header line plus its peak and low times, and the same pointer.
+Both change the output via `updatedMCPToolOutput`. Any failure leaves the original output untouched (fail open).
 """
 
 import json
@@ -119,16 +122,34 @@ def split_charts(block):
     return charts
 
 
-def summary_pointer(text):
+def summary_pointer(text, server):
     run_pk = RUN_PK.search(text)
     if not run_pk:
         return "Full chart: re-run the query, or read its summary resource."
     team = QUERY_URL_TEAM.search(text)
     prefix = f"honeycomb://query-run/{team.group(1)}/" if team else "honeycomb://query-run/"
-    return f"Full chart: read MCP resource {prefix}{run_pk.group(1)}/summary"
+    source = f" from MCP server {server}" if server else ""
+    return f"Full chart: read MCP resource {prefix}{run_pk.group(1)}/summary{source} (not trimmed)."
 
 
-def compact_time_series(text):
+def omit_time_series(text, server=None):
+    """Drops every ASCII chart, leaving a count of series and a pointer to the untrimmed charts."""
+
+    def replace(match):
+        blocks = re.findall(r"```[^\n]*\n(.*?)```", match.group(0), re.DOTALL)
+        series = sum(len(split_charts(block)) for block in blocks)
+        if not series:
+            return ""
+        return (
+            f"# Time Series: {series} series omitted by hook. For trends or exact points, "
+            + summary_pointer(text, server)[len("Full chart: "):]
+            + "\n\n"
+        )
+
+    return TIME_SERIES.sub(replace, text)
+
+
+def compact_time_series(text, server=None):
     """Replaces each ASCII chart with its header line plus peak and low times, keeping the trend readable."""
 
     def replace(match):
@@ -143,14 +164,14 @@ def compact_time_series(text):
             summary = summarise_chart(header, chart_lines)
             if summary:
                 lines.append(f"  {summary}")
-        lines.append(summary_pointer(text))
+        lines.append(summary_pointer(text, server))
         return "\n".join(lines) + "\n\n"
 
     return TIME_SERIES.sub(replace, text)
 
 
-RULES = [
-    ("time_series", compact_time_series),
+CHART_RULES = {"log": omit_time_series, "trim": omit_time_series, "compact": compact_time_series}
+OTHER_RULES = [
     ("dataset_semantics", partial(DATASET_SEMANTICS.sub, "")),
     ("result_urls", partial(RESULT_URLS.sub, "")),
 ]
@@ -163,19 +184,25 @@ def read_mode():
         return "log"
 
 
-def trim_text(text, removed):
-    for name, rule in RULES:
+def server_name(tool_name):
+    parts = (tool_name or "").split("__")
+    return parts[1] if len(parts) >= 3 and parts[0] == "mcp" else None
+
+
+def trim_text(text, removed, chart_rule, server):
+    rules = [("time_series", partial(chart_rule, server=server))] + OTHER_RULES
+    for name, rule in rules:
         before = len(text)
         text = rule(text)
         removed[name] = removed.get(name, 0) + before - len(text)
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
-def trim_blocks(blocks, removed):
+def trim_blocks(blocks, removed, chart_rule, server):
     trimmed = []
     for block in blocks:
         if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-            trimmed.append({**block, "text": trim_text(block["text"], removed)})
+            trimmed.append({**block, "text": trim_text(block["text"], removed, chart_rule, server)})
         else:
             trimmed.append(block)
     return trimmed
@@ -200,14 +227,14 @@ def describe_shape(response):
     return type(response).__name__
 
 
-def trim_response(response, removed):
+def trim_response(response, removed, chart_rule, server):
     """Returns (original_text_chars, trimmed_output) or None when the shape is not recognised."""
     if isinstance(response, str):
-        return len(response), trim_text(response, removed)
+        return len(response), trim_text(response, removed, chart_rule, server)
     if isinstance(response, list):
-        return text_length(response), trim_blocks(response, removed)
+        return text_length(response), trim_blocks(response, removed, chart_rule, server)
     if isinstance(response, dict) and isinstance(response.get("content"), list):
-        return text_length(response["content"]), trim_blocks(response["content"], removed)
+        return text_length(response["content"]), trim_blocks(response["content"], removed, chart_rule, server)
     return None
 
 
@@ -247,7 +274,8 @@ def main():
             shape=describe_shape(response),
         )
         removed = {}
-        result = trim_response(response, removed)
+        chart_rule = CHART_RULES.get(entry["mode"], omit_time_series)
+        result = trim_response(response, removed, chart_rule, server_name(payload.get("tool_name")))
         if result is None:
             entry["applied"] = False
             entry["note"] = "unrecognised shape"
@@ -257,7 +285,7 @@ def main():
         trimmed_chars = text_length(trimmed)
         changed = trimmed_chars < original_chars
         entry.update(original_chars=original_chars, trimmed_chars=trimmed_chars, removed=removed)
-        entry["applied"] = entry["mode"] == "trim" and changed
+        entry["applied"] = entry["mode"] in ("trim", "compact") and changed
         log(entry)
         if entry["applied"]:
             output = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedMCPToolOutput": trimmed}}
