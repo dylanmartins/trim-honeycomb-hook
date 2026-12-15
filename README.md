@@ -180,6 +180,28 @@ cover several, use an alternation such as `mcp__(honeycomb|claude_ai_Honeycomb)_
 
 Claude Code reloads settings automatically; new tool calls use the hook straight away.
 
+### Tag sessions in telemetry (optional)
+
+If you export Claude Code's [OpenTelemetry telemetry](https://docs.claude.com/en/docs/claude-code/monitoring-usage),
+you can mark the sessions that have the hook installed. Then you can compare cost with and without it in your
+backend. Add a resource attribute to the `env` section of `~/.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "OTEL_RESOURCE_ATTRIBUTES": "trim_honeycomb_hook=installed"
+  }
+}
+```
+
+If `OTEL_RESOURCE_ATTRIBUTES` is already set, add the new pair to it after a comma, for example
+`team=platform,trim_honeycomb_hook=installed`. Every metric and event from those sessions then carries
+`trim_honeycomb_hook`, so you can group `cost_usd` or token usage by it, or by it and the user.
+
+The attribute only records that the hook is installed. It doesn't record the mode, and Claude Code reads it when a
+session starts, so a session that is already running keeps its old value. For the mode used on each call, see the
+[log](#log). The hook itself adds nothing to Claude's context for this, so tagging costs no tokens.
+
 ## Log
 
 Each call appends one JSON line to `hook-log.jsonl` with the mode and where it came from (`mode_source`: `agent`,
