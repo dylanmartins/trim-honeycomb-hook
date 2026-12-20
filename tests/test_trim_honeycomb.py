@@ -38,6 +38,24 @@ Dataset semantics:
     - Each row is a span.
 """
 
+COLUMNS = """# Columns
+
+| Name | Type | Expression | Description | LastWritten | SampleValues |
+| --- | --- | --- | --- | --- | --- |
+| event.name | string |  | Identifies the class of event.<br> | 2026-12-20T23:10:00Z | api_request, tool_result |
+| service.name | string |  |  | 2026-12-20T23:10:00Z |  |
+| app.version | string |  |  | 2026-12-20T23:10:00Z |  |
+| cost_usd | float |  |  | 2026-12-20T22:20:00Z |  |
+| cost | derived | $cost_usd | cost in usd |  |  |
+
+---
+Metadata:
+  dataset: example
+  total_items: 5
+"""
+COLUMN_VALUES = ["event.name", "Identifies the class of event.<br>", "api_request, tool_result", "service.name",
+                 "app.version", "cost_usd", "2026-12-20T22:20:00Z", "cost", "derived", "$cost_usd", "cost in usd"]
+
 
 class TrimHoneycombTest(unittest.TestCase):
     def setUp(self):
@@ -227,6 +245,28 @@ class TrimHoneycombTest(unittest.TestCase):
         entry = self.last_log_entry()
         self.assertEqual((entry["mode"], entry["mode_source"]), ("log", "default"))
         self.assertIn("unknown mode 'trimm' in mode file", entry["mode_notes"])
+
+    def test_dataset_columns_are_compacted_without_losing_values(self):
+        text = self.output([{"type": "text", "text": COLUMNS}], "trim", "mcp__honeycomb__get_dataset_columns")[0]["text"]
+        self.assertIn("string @ 2026-12-20T23:10:00Z: service.name, app.version", text)
+        self.assertIn("float @ 2026-12-20T22:20:00Z: cost_usd", text)
+        self.assertIn("cost | derived\n  desc: cost in usd\n  expr: $cost_usd", text)
+        for value in COLUMN_VALUES:
+            self.assertIn(value, text)
+        self.assertIn("total_items: 5", text)
+        self.assertNotIn("| --- |", text)
+
+    def test_dataset_columns_table_that_does_not_parse_is_kept(self):
+        broken = COLUMNS.replace("| cost_usd | float |", "| cost_usd | float | extra |")
+        stdout = self.run_hook(
+            {**self.payload([{"type": "text", "text": broken}]), "tool_name": "mcp__honeycomb__get_dataset_columns"},
+            mode="trim",
+        )
+        self.assertEqual(stdout, "")
+
+    def test_dataset_columns_are_unchanged_in_log_mode(self):
+        payload = {**self.payload([{"type": "text", "text": COLUMNS}]), "tool_name": "mcp__honeycomb__get_dataset_columns"}
+        self.assertEqual(self.run_hook(payload, mode="log"), "")
 
     def test_log_rotates_into_at_most_five_files(self):
         script = self.dir / "trim_honeycomb.py"

@@ -14,6 +14,9 @@ In every mode that changes the output, the hook:
 - removes the `Dataset semantics:` block,
 - removes the `query_result_json` and `query_result_image` URL lines,
 - handles the `# Time Series` section as the mode says (below).
+- rewrites a `get_dataset_columns` schema table into a shorter form that keeps every value: columns with only a
+  name, type and last-written time are listed together on one line per type and time, and the others keep their
+  description, sample values and expression whole. If the table does not parse cleanly, it is left as it is.
 
 It keeps the results table, metadata, `query_url`, `query_run_pk` and any non-text blocks (resource links).
 

@@ -37,7 +37,11 @@ PLOT_DOT = "·"
 MAX_TIMES_LISTED = 3
 DATASET_SEMANTICS = re.compile(r"^---\nDataset semantics:\n(?:[ \t].*(?:\n|\Z))*", re.MULTILINE)
 RESULT_URLS = re.compile(r"^[ \t]*query_result_(?:json|image): .*(?:\n|\Z)", re.MULTILINE)
-
+COLUMNS_TABLE = re.compile(
+    r"^# Columns\n+\| Name \| Type \| Expression \| Description \| LastWritten \| SampleValues \|\n"
+    r"\|(?: --- \|)+\n((?:\|.*\|(?:\n|\Z))+)",
+    re.MULTILINE,
+)
 
 
 def bucket_seconds(header):
@@ -173,11 +177,47 @@ def compact_time_series(text, server=None):
     return TIME_SERIES.sub(replace, text)
 
 
+def compact_columns_table(match):
+    """Rewrites a get_dataset_columns table without losing any value, or returns it unchanged."""
+    rows = []
+    for line in match.group(1).splitlines():
+        if "\\|" in line:
+            return match.group(0)
+        cells = [cell.strip() for cell in line.strip()[1:-1].split(" | ")]
+        if len(cells) != 6:
+            return match.group(0)
+        rows.append(cells)
+    plain = {}
+    detailed = []
+    for name, kind, expression, description, last_written, samples in rows:
+        if not (expression or description or samples):
+            plain.setdefault((kind, last_written), []).append(name)
+            continue
+        lines = [f"{name} | {kind}" + (f" | written {last_written}" if last_written else "")]
+        lines += [f"  {label}: {value}" for label, value in
+                  (("desc", description), ("samples", samples), ("expr", expression)) if value]
+        detailed.append("\n".join(lines))
+    out = [f"# Columns ({len(rows)}, compacted by hook; every value kept)", "Plain columns, as type @ last written: names"]
+    out += [f"{kind} @ {last or 'never'}: " + ", ".join(names) for (kind, last), names in plain.items()]
+    if detailed:
+        out += ["", "Columns with a description, samples or an expression:"] + detailed
+    text = "\n".join(out) + "\n"
+    # Only use the compact form when every original cell value survives in it.
+    if any(cell and cell not in text for row in rows for cell in row):
+        return match.group(0)
+    return text
+
+
+def compact_dataset_columns(text):
+    return COLUMNS_TABLE.sub(compact_columns_table, text)
+
+
 CHART_RULES = {"log": omit_time_series, "trim": omit_time_series, "compact": compact_time_series}
 MODES = tuple(CHART_RULES)
 OTHER_RULES = [
     ("dataset_semantics", partial(DATASET_SEMANTICS.sub, "")),
     ("result_urls", partial(RESULT_URLS.sub, "")),
+    ("dataset_columns", compact_dataset_columns),
 ]
 
 
