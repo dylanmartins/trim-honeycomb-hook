@@ -42,6 +42,11 @@ COLUMNS_TABLE = re.compile(
     r"\|(?: --- \|)+\n((?:\|.*\|(?:\n|\Z))+)",
     re.MULTILINE,
 )
+FOUND_COLUMNS_TABLE = re.compile(
+    r"^# Columns\n+\| Name \| Type \| MetricInfo \| Description \| DatasetSlug \| LastWritten \|\n"
+    r"\|(?: --- \|)+\n((?:\|.*\|(?:\n|\Z))+)",
+    re.MULTILINE,
+)
 
 
 def bucket_seconds(header):
@@ -177,16 +182,28 @@ def compact_time_series(text, server=None):
     return TIME_SERIES.sub(replace, text)
 
 
+def table_rows(body, width):
+    """Splits a markdown table body into rows of `width` cells, or returns None if any row does not parse."""
+    rows = []
+    for line in body.splitlines():
+        if "\\|" in line:
+            return None
+        cells = [cell.strip() for cell in line.strip()[1:-1].split(" | ")]
+        if len(cells) != width:
+            return None
+        rows.append(cells)
+    return rows
+
+
+def keeps_every_value(rows, text):
+    return all(not cell or cell in text for row in rows for cell in row)
+
+
 def compact_columns_table(match):
     """Rewrites a get_dataset_columns table without losing any value, or returns it unchanged."""
-    rows = []
-    for line in match.group(1).splitlines():
-        if "\\|" in line:
-            return match.group(0)
-        cells = [cell.strip() for cell in line.strip()[1:-1].split(" | ")]
-        if len(cells) != 6:
-            return match.group(0)
-        rows.append(cells)
+    rows = table_rows(match.group(1), 6)
+    if rows is None:
+        return match.group(0)
     plain = {}
     detailed = []
     for name, kind, expression, description, last_written, samples in rows:
@@ -202,14 +219,39 @@ def compact_columns_table(match):
     if detailed:
         out += ["", "Columns with a description, samples or an expression:"] + detailed
     text = "\n".join(out) + "\n"
-    # Only use the compact form when every original cell value survives in it.
-    if any(cell and cell not in text for row in rows for cell in row):
+    return text if keeps_every_value(rows, text) else match.group(0)
+
+
+def compact_found_columns_table(match):
+    """Rewrites a find_columns table without losing any value, or returns it unchanged."""
+    rows = table_rows(match.group(1), 6)
+    if rows is None:
         return match.group(0)
-    return text
+    plain = {}
+    detailed = []
+    for name, kind, metric, description, datasets, last_written in rows:
+        if not description:
+            plain.setdefault((kind, metric, datasets, last_written), []).append(name)
+            continue
+        fields = [name, kind, metric, f"in {datasets}" if datasets else "", f"written {last_written}" if last_written else ""]
+        detailed.append(" | ".join(f for f in fields if f) + f"\n  desc: {description}")
+    out = [f"# Columns ({len(rows)}, compacted by hook; every value kept; groups in order of best match)",
+           "Columns without a description, as type [metric info] in datasets @ last written: names"]
+    for (kind, metric, datasets, last), names in plain.items():
+        label = " ".join(part for part in (kind, metric, f"in {datasets}" if datasets else "") if part)
+        out.append(f"{label} @ {last or 'never'}: " + ", ".join(names))
+    if detailed:
+        out += ["", "Columns with a description:"] + detailed
+    text = "\n".join(out) + "\n"
+    return text if keeps_every_value(rows, text) else match.group(0)
 
 
 def compact_dataset_columns(text):
     return COLUMNS_TABLE.sub(compact_columns_table, text)
+
+
+def compact_found_columns(text):
+    return FOUND_COLUMNS_TABLE.sub(compact_found_columns_table, text)
 
 
 CHART_RULES = {"log": omit_time_series, "trim": omit_time_series, "compact": compact_time_series}
@@ -218,6 +260,7 @@ OTHER_RULES = [
     ("dataset_semantics", partial(DATASET_SEMANTICS.sub, "")),
     ("result_urls", partial(RESULT_URLS.sub, "")),
     ("dataset_columns", compact_dataset_columns),
+    ("found_columns", compact_found_columns),
 ]
 
 
