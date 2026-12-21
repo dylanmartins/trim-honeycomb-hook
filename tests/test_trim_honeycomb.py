@@ -56,6 +56,24 @@ Metadata:
 COLUMN_VALUES = ["event.name", "Identifies the class of event.<br>", "api_request, tool_result", "service.name",
                  "app.version", "cost_usd", "2026-12-20T22:20:00Z", "cost", "derived", "$cost_usd", "cost in usd"]
 
+FOUND_COLUMNS = """# Columns
+
+| Name | Type | MetricInfo | Description | DatasetSlug | LastWritten |
+| --- | --- | --- | --- | --- | --- |
+| requests_total | float | sum(cumulative,monotonic) |  | example-metrics | 2026-12-20T23:10:00Z |
+| request.size | integer |  |  | shop-api | 2026-12-20T23:10:00Z |
+| errors_total | float | sum(cumulative,monotonic) |  | example-metrics | 2026-12-20T23:10:00Z |
+| request.id | string |  | Unique id of the request. | shop-api, cart-api | 2026-12-19T10:00:00Z |
+| request.bytes | integer |  |  | shop-api | 2026-12-20T23:10:00Z |
+| request.rate | calculated |  |  | shop-api |  |
+
+---
+Metadata:
+  find_input: request
+  total_items: 6
+"""
+FOUND_COLUMN_VALUES = {cell.strip() for line in FOUND_COLUMNS.splitlines()[4:10] for cell in line.strip("|").split("|")} - {""}
+
 
 class TrimHoneycombTest(unittest.TestCase):
     def setUp(self):
@@ -266,6 +284,30 @@ class TrimHoneycombTest(unittest.TestCase):
 
     def test_dataset_columns_are_unchanged_in_log_mode(self):
         payload = {**self.payload([{"type": "text", "text": COLUMNS}]), "tool_name": "mcp__honeycomb__get_dataset_columns"}
+        self.assertEqual(self.run_hook(payload, mode="log"), "")
+
+    def test_found_columns_are_compacted_without_losing_values(self):
+        text = self.output([{"type": "text", "text": FOUND_COLUMNS}], "trim", "mcp__honeycomb__find_columns")[0]["text"]
+        self.assertIn("float sum(cumulative,monotonic) in example-metrics @ 2026-12-20T23:10:00Z: requests_total, errors_total", text)
+        self.assertIn("integer in shop-api @ 2026-12-20T23:10:00Z: request.size, request.bytes", text)
+        self.assertIn("calculated in shop-api @ never: request.rate", text)
+        self.assertIn("request.id | string | in shop-api, cart-api | written 2026-12-19T10:00:00Z\n  desc: Unique id of the request.", text)
+        for value in FOUND_COLUMN_VALUES:
+            self.assertIn(value, text)
+        self.assertIn("total_items: 6", text)
+        self.assertNotIn("| --- |", text)
+
+    def test_found_columns_table_that_does_not_parse_is_kept(self):
+        for broken in (FOUND_COLUMNS.replace("| request.size | integer |", "| request.size | integer | extra |"),
+                       FOUND_COLUMNS.replace("Unique id of the request.", "Unique id \\| of the request.")):
+            stdout = self.run_hook(
+                {**self.payload([{"type": "text", "text": broken}]), "tool_name": "mcp__honeycomb__find_columns"},
+                mode="trim",
+            )
+            self.assertEqual(stdout, "")
+
+    def test_found_columns_are_unchanged_in_log_mode(self):
+        payload = {**self.payload([{"type": "text", "text": FOUND_COLUMNS}]), "tool_name": "mcp__honeycomb__find_columns"}
         self.assertEqual(self.run_hook(payload, mode="log"), "")
 
     def test_log_rotates_into_at_most_five_files(self):

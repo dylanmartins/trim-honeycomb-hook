@@ -17,6 +17,8 @@ In every mode that changes the output, the hook:
 - rewrites a `get_dataset_columns` schema table into a shorter form that keeps every value: columns with only a
   name, type and last-written time are listed together on one line per type and time, and the others keep their
   description, sample values and expression whole. If the table does not parse cleanly, it is left as it is.
+- does the same for a `find_columns` table: columns without a description are grouped by type, metric info, datasets
+  and last-written time, in order of best match, and the others keep every value whole.
 
 It keeps the results table, metadata, `query_url`, `query_run_pk` and any non-text blocks (resource links).
 
